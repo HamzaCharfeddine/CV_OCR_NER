@@ -1,0 +1,31 @@
+{
+  "personal_info": {
+    "name": "Jessica",
+    "email": null,
+    "location": "Claire © Montgomery Street, San"
+  },
+  "education": [
+    {
+      "degree": "HISTORY LANGUAGES EDUCATION",
+      "institution": "Osmania University, Hyderabad",
+      "graduation_year": "2016"
+    },
+    {
+      "degree": "Bachelor of Science",
+      "institution": "University of"
+    },
+    {
+      "degree": "MAter of Science | Computer Science"
+    }
+  ],
+  "experience": [
+    {
+      "position": "WORK"
+    }
+  ],
+  "skills": [
+    "Java, Javascript, CSS, Eclipse, Netbeans",
+    "PHP",
+    "‘+ MySQL, IBM BD2, SAP, MongoDB, SSOT ‘* Good communication skills ‘+ Server Operating Systems: Windows, Linux/Unix Excellent problem solving abilities ‘+ Web technologies: HTML, CSS, XML, Jquery = Core Java/Cic+"
+  ]
+}
