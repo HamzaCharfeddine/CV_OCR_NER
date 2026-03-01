@@ -45,17 +45,6 @@ def preprocess_data(file_path):
 
 
 def tokenize_resume(text, tokenizer, max_len):
-    """
-    Tokenize resume text with BERT tokenizer
-    
-    Args:
-        text: Resume text
-        tokenizer: BERT tokenizer
-        max_len: Maximum sequence length
-    
-    Returns:
-        Dictionary with input_ids, attention_mask, etc.
-    """
     tok = tokenizer(
         text, 
         max_length=max_len, 
@@ -64,12 +53,17 @@ def tokenize_resume(text, tokenizer, max_len):
         truncation=True
     )
 
-    return {
+    result = {
         'input_ids': torch.tensor(tok['input_ids'], dtype=torch.long),
-        'token_type_ids': torch.tensor(tok['token_type_ids'], dtype=torch.long),
         'attention_mask': torch.tensor(tok['attention_mask'], dtype=torch.long),
         'offset_mapping': tok['offset_mapping']
     }
+
+    # RoBERTa does not produce token_type_ids — only include if present (e.g. BERT)
+    if 'token_type_ids' in tok:
+        result['token_type_ids'] = torch.tensor(tok['token_type_ids'], dtype=torch.long)
+
+    return result
 
 
 def split_text_into_chunks(text, tokenizer, max_len=450, overlap=50):

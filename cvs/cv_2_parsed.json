@@ -1,52 +1,23 @@
 {
   "personal_info": {
     "name": "Ayush Srivastava",
-    "email": null,
+    "email": "25432 srivastavs61@gmail.com",
     "location": null
   },
   "education": [
     {
-      "degree": "B.Tech",
-      "institution": "Avanti Learning Centres",
-      "graduation_year": "2015"
-    },
-    {
-      "degree": "B",
-      "institution": "JSSATE, No"
-    },
-    {
-      "institution": "Tech"
+      "college": "JSSATE"
     }
   ],
   "experience": [
     {
-      "position": "Web Developer",
-      "company": "img",
-      "duration": "3+ years"
-    },
-    {
-      "position": "Software Engineer",
-      "company": "ECell-IITK"
-    },
-    {
-      "position": "Visualization Analyst",
-      "company": "TAC"
-    },
-    {
-      "position": "Technical Head"
-    },
-    {
-      "position": "Development"
-    },
-    {
-      "position": "Head"
+      "position": "Web Developer"
     }
   ],
   "skills": [
-    "o Algorithms o Data Structures o SQL based DBMS o Turing Machines o OS Concepts",
-    "C/C++",
-    "o Designing (UI/UX & Photoshop) o Web Development (HTML & CSS",
-    "Frontend: ReactJS, Gatsby, jQuery, JavaScript, HTML, CSS, Materialize, Bootstrap, Bulma Backend: Flask Data Visualization: D3, Matplotlib Data Analysis: Pandas Cloud Suite: Google Cloud Platform Programming Languages: C++, C, Python Database: Oracle SQL Data Structures and Algorithms in C++ Agile/Scrum and Design",
-    "HTML Fundamentals CSS Fundamentals SQL Fundamentals INTERESTS Web Development Machine Learning Automation"
+    "C/C++ Programming o Designing (UI/UX &",
+    "(HTML",
+    "ILLS Frontend: ReactJS, Gatsby, jQuery, JavaScript, HTML, CSS, Materialize, Bootstrap, Bulma Backend: Flask Data Visualization: D3, Matplotlib Data Analysis: Pandas Cloud Suite: Google Cloud Platform Programming Languages: C++, C, Python Database: Oracle SQL Data Structures and Algorithms in C++ Agile/Scrum and Design thinking approaches",
+    "CSS"
   ]
 }

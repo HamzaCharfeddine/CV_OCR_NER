@@ -1,51 +1,76 @@
+"""
+Training Utilities for CV Resume NER
+Works with BERT, RoBERTa, and DeBERTa — all handled generically.
+"""
+
 import re
 import json
 import logging
 import numpy as np
-from tqdm import trange
+from tqdm import trange, tqdm
 import torch
-from torch.utils.data import Dataset, DataLoader, RandomSampler, SequentialSampler
-from seqeval.metrics import classification_report
-from sklearn.metrics import confusion_matrix
+from torch.utils.data import Dataset
+from sklearn.metrics import classification_report, f1_score
+
+# ── LABEL DEFINITIONS ─────────────────────────────────────────────────────────
+tags_vals = [
+    "UNKNOWN", "O", "Name", "Degree", "Skills", "College Name",
+    "Email Address", "Designation", "Companies worked at",
+    "Graduation Year", "Years of Experience", "Location"
+]
+tag2idx = {t: i for i, t in enumerate(tags_vals)}
+idx2tag = {i: t for i, t in enumerate(tags_vals)}
+
+# Labels to EXCLUDE from F1 metric (background / padding labels)
+IGNORE_LABELS = {"UNKNOWN", "O"}
+ENTITY_LABELS = [t for t in tags_vals if t not in IGNORE_LABELS]
+
+# ── DATA LOADING ──────────────────────────────────────────────────────────────
 
 def convert_goldparse(dataturks_JSON_FilePath):
+    """Parse Dataturks JSONL into [(text, {entities: [...]})] format."""
     try:
         training_data = []
-        lines = []
-        with open(dataturks_JSON_FilePath, 'r') as f:
+        with open(dataturks_JSON_FilePath, 'r', encoding='utf-8') as f:
             lines = f.readlines()
 
         for line in lines:
+            line = line.strip()
+            if not line:
+                continue
             data = json.loads(line)
             text = data['content'].replace("\n", " ")
             entities = []
-            data_annotations = data['annotation']
-            if data_annotations is not None:
-                for annotation in data_annotations:
-                    point = annotation['points'][0]
-                    labels = annotation['label']
-                    if not isinstance(labels, list):
-                        labels = [labels]
-
-                    for label in labels:
-                        point_start = point['start']
-                        point_end = point['end']
-                        point_text = point['text']
-
-                        lstrip_diff = len(point_text) - len(point_text.lstrip())
-                        rstrip_diff = len(point_text) - len(point_text.rstrip())
-                        if lstrip_diff != 0:
-                            point_start = point_start + lstrip_diff
-                        if rstrip_diff != 0:
-                            point_end = point_end - rstrip_diff
-                        entities.append((point_start, point_end + 1, label))
+            data_annotations = data.get('annotation') or []
+            for annotation in data_annotations:
+                point = annotation['points'][0]
+                labels = annotation['label']
+                if not isinstance(labels, list):
+                    labels = [labels]
+                for label in labels:
+                    if label not in tag2idx:
+                        continue
+                    start = point['start']
+                    end   = point['end']
+                    txt   = point['text']
+                    # Strip surrounding whitespace from span
+                    lstrip = len(txt) - len(txt.lstrip())
+                    rstrip = len(txt) - len(txt.rstrip())
+                    if lstrip:
+                        start += lstrip
+                    if rstrip:
+                        end -= rstrip
+                    entities.append((start, end + 1, label))
             training_data.append((text, {"entities": entities}))
         return training_data
+
     except Exception as e:
-        logging.exception("Unable to process " + dataturks_JSON_FilePath + "\n" + "error = " + str(e))
-        return None
+        logging.exception(f"Unable to process {dataturks_JSON_FilePath}: {e}")
+        return []
+
 
 def trim_entity_spans(data: list) -> list:
+    """Remove leading/trailing whitespace tokens from entity spans."""
     invalid_span_tokens = re.compile(r'\s')
     cleaned_data = []
     for text, annotations in data:
@@ -53,7 +78,7 @@ def trim_entity_spans(data: list) -> list:
         valid_entities = []
         for start, end, label in entities:
             valid_start = start
-            valid_end = end
+            valid_end   = end
             while valid_start < len(text) and invalid_span_tokens.match(text[valid_start]):
                 valid_start += 1
             while valid_end > 1 and invalid_span_tokens.match(text[valid_end - 1]):
@@ -62,7 +87,11 @@ def trim_entity_spans(data: list) -> list:
         cleaned_data.append([text, {'entities': valid_entities}])
     return cleaned_data
 
+
+# ── TOKEN-LEVEL LABEL ASSIGNMENT ──────────────────────────────────────────────
+
 def get_label(offset, labels):
+    """Map a (char_start, char_end) token offset to its entity label."""
     if offset[0] == 0 and offset[1] == 0:
         return 'O'
     for label in labels:
@@ -70,165 +99,226 @@ def get_label(offset, labels):
             return label[2]
     return 'O'
 
-tags_vals = ["UNKNOWN", "O", "Name", "Degree", "Skills", "College Name", "Email Address",
-             "Designation", "Companies worked at", "Graduation Year", "Years of Experience", "Location"]
 
-tag2idx = {t: i for i, t in enumerate(tags_vals)}
-idx2tag = {i: t for i, t in enumerate(tags_vals)}
+# ── DATASET ───────────────────────────────────────────────────────────────────
 
 def process_resume(data, tokenizer, tag2idx, max_len, is_test=False):
-    # FIX: Use __call__ instead of encode_plus for robustness
-    # Padding and truncation must be explicit
+    """
+    Tokenize a single resume and align labels to subword tokens.
+    Works for BERT (has token_type_ids), RoBERTa and DeBERTa (no token_type_ids).
+    """
     tok = tokenizer(
         data[0],
         max_length=max_len,
         return_offsets_mapping=True,
         padding='max_length',
-        truncation=True
+        truncation=True,
     )
 
-    curr_sent = {'orig_labels': [], 'labels': []}
+    result = {
+        'input_ids':      tok['input_ids'],
+        'attention_mask': tok['attention_mask'],
+        'labels':         [],
+        'orig_labels':    [],
+    }
 
+    # Only BERT returns token_type_ids — keep it if present
+    if 'token_type_ids' in tok:
+        result['token_type_ids'] = tok['token_type_ids']
 
     if not is_test:
-        labels = data[1]['entities']
+        labels = list(data[1]['entities'])  # copy so reverse is safe
         labels.reverse()
         for off in tok['offset_mapping']:
             label = get_label(off, labels)
-            curr_sent['orig_labels'].append(label)
-            curr_sent['labels'].append(tag2idx[label])
+            result['orig_labels'].append(label)
+            result['labels'].append(tag2idx[label])
 
-    # Return dictionary directly
-    return {
-        'input_ids': tok['input_ids'],
-        'token_type_ids': tok['token_type_ids'],
-        'attention_mask': tok['attention_mask'],
-        'labels': curr_sent['labels'],
-        'orig_labels': curr_sent['orig_labels']
-    }
+    return result
+
 
 class ResumeDataset(Dataset):
     def __init__(self, resume, tokenizer, tag2idx, max_len, is_test=False):
-        self.resume = resume
+        self.resume    = resume
         self.tokenizer = tokenizer
-        self.is_test = is_test
-        self.tag2idx = tag2idx
-        self.max_len = max_len
+        self.tag2idx   = tag2idx
+        self.max_len   = max_len
+        self.is_test   = is_test
 
     def __len__(self):
         return len(self.resume)
 
     def __getitem__(self, idx):
-        data = process_resume(self.resume[idx], self.tokenizer, self.tag2idx, self.max_len, self.is_test)
-        return {
-            'input_ids': torch.tensor(data['input_ids'], dtype=torch.long),
-            'token_type_ids': torch.tensor(data['token_type_ids'], dtype=torch.long),
+        data = process_resume(
+            self.resume[idx], self.tokenizer, self.tag2idx,
+            self.max_len, self.is_test
+        )
+        item = {
+            'input_ids':      torch.tensor(data['input_ids'],      dtype=torch.long),
             'attention_mask': torch.tensor(data['attention_mask'], dtype=torch.long),
-            'labels': torch.tensor(data['labels'], dtype=torch.long),
-            'orig_label': data['orig_labels']
+            'labels':         torch.tensor(data['labels'],         dtype=torch.long),
+            'orig_label':     data['orig_labels'],
         }
+        # Include token_type_ids only if the tokenizer produced them (BERT only)
+        if 'token_type_ids' in data:
+            item['token_type_ids'] = torch.tensor(data['token_type_ids'], dtype=torch.long)
+        return item
 
-def get_hyperparameters(model, ff):
-    if ff:
-        param_optimizer = list(model.named_parameters())
-        no_decay = ["bias", "gamma", "beta"]
-        optimizer_grouped_parameters = [
-            {"params": [p for n, p in param_optimizer if not any(nd in n for nd in no_decay)], "weight_decay_rate": 0.01},
-            {"params": [p for n, p in param_optimizer if any(nd in n for nd in no_decay)], "weight_decay_rate": 0.0},
-        ]
-    else:
-        param_optimizer = list(model.classifier.named_parameters())
-        optimizer_grouped_parameters = [{"params": [p for n, p in param_optimizer]}]
-    return optimizer_grouped_parameters
 
-def get_special_tokens(tokenizer, tag2idx):
-    vocab = tokenizer.get_vocab()
-    pad_tok = vocab["[PAD]"]
-    sep_tok = vocab["[SEP]"]
-    cls_tok = vocab["[CLS]"]
-    o_lab = tag2idx["O"]
-    return pad_tok, sep_tok, cls_tok, o_lab
+# ── METRICS ───────────────────────────────────────────────────────────────────
 
-def annot_confusion_matrix(valid_tags, pred_tags):
-    header = sorted(list(set(valid_tags + pred_tags)))
-    matrix = confusion_matrix(valid_tags, pred_tags, labels=header)
-    mat_formatted = [header[i] + "\t\t\t" + str(row) for i, row in enumerate(matrix)]
-    content = "\t" + " ".join(header) + "\n" + "\n".join(mat_formatted)
-    return content
+def compute_entity_f1(true_ids: list, pred_ids: list) -> float:
+    """
+    Compute macro-averaged F1 across entity classes (excluding O and UNKNOWN).
+    Returns 0.0 if no entity tokens are present.
+    """
+    entity_idx = [tag2idx[l] for l in ENTITY_LABELS]
+    mask = np.isin(true_ids, entity_idx)
+    if mask.sum() == 0:
+        return 0.0
+    return f1_score(
+        np.array(true_ids)[mask],
+        np.array(pred_ids)[mask],
+        labels=entity_idx,
+        average='macro',
+        zero_division=0,
+    )
 
-def flat_accuracy(valid_tags, pred_tags):
-    return (np.array(valid_tags) == np.array(pred_tags)).mean()
 
-def train_and_val_model(model, tokenizer, optimizer, epochs, idx2tag, tag2idx, max_grad_norm, device, train_dataloader, valid_dataloader):
-    pad_tok, sep_tok, cls_tok, o_lab = get_special_tokens(tokenizer, tag2idx)
+def print_classification_report(true_ids: list, pred_ids: list):
+    """Print per-class P/R/F1 for entity labels."""
+    entity_idx    = [tag2idx[l] for l in ENTITY_LABELS]
+    target_names  = ENTITY_LABELS
+    print(classification_report(
+        true_ids, pred_ids,
+        labels=entity_idx,
+        target_names=target_names,
+        zero_division=0,
+    ))
 
-    for epoch in trange(epochs, desc="Epoch"):
+
+# ── TRAINING LOOP ─────────────────────────────────────────────────────────────
+
+def train_and_val_model(
+    model,
+    tokenizer,
+    optimizer,
+    scheduler,
+    epochs,
+    max_grad_norm,
+    device,
+    train_dataloader,
+    valid_dataloader,
+    output_path,
+    model_short_name,
+):
+    """
+    Train for `epochs` epochs, saving the best checkpoint by validation entity F1.
+
+    Returns
+    -------
+    best_val_f1 : float
+    best_ckpt_path : str   path to the saved best checkpoint
+    """
+    best_val_f1    = 0.0
+    best_ckpt_path = f"{output_path}/best_{model_short_name}.bin"
+
+    pad_id = tokenizer.pad_token_id
+    cls_id = tokenizer.cls_token_id
+    sep_id = tokenizer.sep_token_id
+
+    for epoch in trange(epochs, desc=f"[{model_short_name}] Epoch"):
+        # ── TRAIN ──────────────────────────────────────────────────────────
         model.train()
-        tr_loss, tr_accuracy = 0, 0
-        nb_tr_examples, nb_tr_steps = 0, 0
-        tr_preds, tr_labels = [], []
+        tr_loss, nb_tr_steps = 0.0, 0
+        tr_true, tr_pred     = [], []
 
-        for step, batch in enumerate(train_dataloader):
-            b_input_ids, b_input_mask, b_labels = batch['input_ids'].to(device), batch['attention_mask'].to(device), batch['labels'].to(device)
+        for batch in tqdm(train_dataloader, desc="  Train", leave=False):
+            b_ids    = batch['input_ids'].to(device)
+            b_mask   = batch['attention_mask'].to(device)
+            b_labels = batch['labels'].to(device)
 
-            outputs = model(b_input_ids, token_type_ids=None, attention_mask=b_input_mask, labels=b_labels, return_dict=True)
-            loss = outputs.loss
-            tr_logits = outputs.logits
+            inputs = dict(
+                input_ids      = b_ids,
+                attention_mask = b_mask,
+                labels         = b_labels,
+                return_dict    = True,
+            )
+            if 'token_type_ids' in batch:
+                inputs['token_type_ids'] = batch['token_type_ids'].to(device)
+
+            outputs = model(**inputs)
+            loss    = outputs.loss
+            logits  = outputs.logits
 
             loss.backward()
-            tr_loss += loss.item()
-            nb_tr_examples += b_input_ids.size(0)
-            nb_tr_steps += 1
-
-            preds_mask = ((b_input_ids != cls_tok) & (b_input_ids != pad_tok) & (b_input_ids != sep_tok))
-
-            tr_logits = tr_logits.cpu().detach().numpy()
-            tr_label_ids = torch.masked_select(b_labels, (preds_mask == 1))
-            preds_mask = preds_mask.cpu().detach().numpy()
-            tr_batch_preds = np.argmax(tr_logits[preds_mask.squeeze()], axis=1)
-            tr_batch_labels = tr_label_ids.to("cpu").numpy()
-            tr_preds.extend(tr_batch_preds)
-            tr_labels.extend(tr_batch_labels)
-
-            tmp_tr_accuracy = flat_accuracy(tr_batch_labels, tr_batch_preds)
-            tr_accuracy += tmp_tr_accuracy
-
-            torch.nn.utils.clip_grad_norm_(parameters=model.parameters(), max_norm=max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
+            scheduler.step()
             model.zero_grad()
 
-        print(f"Train loss: {tr_loss / nb_tr_steps}")
-        print(f"Train accuracy: {tr_accuracy / nb_tr_steps}")
+            tr_loss    += loss.item()
+            nb_tr_steps += 1
 
-        # Validation
+            # Mask out CLS / SEP / PAD tokens for accuracy
+            valid_mask = (b_ids != pad_id) & (b_ids != cls_id) & (b_ids != sep_id)
+            flat_preds  = torch.argmax(logits, dim=2)[valid_mask].cpu().tolist()
+            flat_labels = b_labels[valid_mask].cpu().tolist()
+            tr_true.extend(flat_labels)
+            tr_pred.extend(flat_preds)
+
+        train_acc = (np.array(tr_true) == np.array(tr_pred)).mean()
+        print(f"\n[{model_short_name}] Epoch {epoch+1} | "
+              f"Train loss: {tr_loss/nb_tr_steps:.4f} | "
+              f"Train acc: {train_acc:.4f}", flush=True)
+
+        # ── VALIDATE ───────────────────────────────────────────────────────
         model.eval()
-        eval_loss, eval_accuracy = 0, 0
-        nb_eval_steps, nb_eval_examples = 0, 0
-        predictions, true_labels = [], []
+        val_loss, nb_val_steps = 0.0, 0
+        val_true, val_pred     = [], []
 
-        for batch in valid_dataloader:
-            b_input_ids, b_input_mask, b_labels = batch['input_ids'].to(device), batch['attention_mask'].to(device), batch['labels'].to(device)
+        for batch in tqdm(valid_dataloader, desc="  Val", leave=False):
+            b_ids    = batch['input_ids'].to(device)
+            b_mask   = batch['attention_mask'].to(device)
+            b_labels = batch['labels'].to(device)
+
+            inputs = dict(
+                input_ids      = b_ids,
+                attention_mask = b_mask,
+                labels         = b_labels,
+                return_dict    = True,
+            )
+            if 'token_type_ids' in batch:
+                inputs['token_type_ids'] = batch['token_type_ids'].to(device)
 
             with torch.no_grad():
-                outputs = model(b_input_ids, token_type_ids=None, attention_mask=b_input_mask, labels=b_labels, return_dict=True)
-                tmp_eval_loss = outputs.loss
-                logits = outputs.logits
+                outputs  = model(**inputs)
+                val_loss += outputs.loss.item()
+                logits    = outputs.logits
 
-            preds_mask = ((b_input_ids != cls_tok) & (b_input_ids != pad_tok) & (b_input_ids != sep_tok))
+            valid_mask  = (b_ids != pad_id) & (b_ids != cls_id) & (b_ids != sep_id)
+            flat_preds   = torch.argmax(logits, dim=2)[valid_mask].cpu().tolist()
+            flat_labels  = b_labels[valid_mask].cpu().tolist()
+            val_true.extend(flat_labels)
+            val_pred.extend(flat_preds)
+            nb_val_steps += 1
 
-            logits = logits.cpu().detach().numpy()
-            label_ids = torch.masked_select(b_labels, (preds_mask == 1))
-            preds_mask = preds_mask.cpu().detach().numpy()
-            val_batch_preds = np.argmax(logits[preds_mask.squeeze()], axis=1)
-            val_batch_labels = label_ids.to("cpu").numpy()
-            predictions.extend(val_batch_preds)
-            true_labels.extend(val_batch_labels)
+        val_acc = (np.array(val_true) == np.array(val_pred)).mean()
+        val_f1  = compute_entity_f1(val_true, val_pred)
 
-            tmp_eval_accuracy = flat_accuracy(val_batch_labels, val_batch_preds)
-            eval_loss += tmp_eval_loss.mean().item()
-            eval_accuracy += tmp_eval_accuracy
-            nb_eval_examples += b_input_ids.size(0)
-            nb_eval_steps += 1
+        print(f"[{model_short_name}] Epoch {epoch+1} | "
+              f"Val loss: {val_loss/nb_val_steps:.4f} | "
+              f"Val acc: {val_acc:.4f} | "
+              f"Val entity F1: {val_f1:.4f}", flush=True)
 
-        print(f"Validation loss: {eval_loss / nb_eval_steps}")
-        print(f"Validation Accuracy: {eval_accuracy / nb_eval_steps}")
+        # Save best checkpoint
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            torch.save({"model_state_dict": model.state_dict()}, best_ckpt_path)
+            print(f"  ✓ New best F1={val_f1:.4f} — saved to {best_ckpt_path}", flush=True)
+
+    # Print full classification report using best checkpoint
+    print(f"\n[{model_short_name}] Final validation classification report:", flush=True)
+    print_classification_report(val_true, val_pred)
+
+    return best_val_f1, best_ckpt_path
